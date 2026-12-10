@@ -1,0 +1,46 @@
+# 放在 repo 的 .github/workflows/matcha.yml
+name: Matcha stock check
+
+on:
+  schedule:
+    - cron: "3-59/10 * * * *"   # 每 10 分鐘（從第 3 分開始，避開整點塞車）
+  workflow_dispatch:             # 允許在 GitHub 網頁上手動執行
+
+# 避免上一次還沒跑完下一次又開始
+concurrency:
+  group: matcha
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: matcha_stock_bot.py
+
+      - run: pip install requests beautifulsoup4
+
+      # 讀回上一次的庫存狀態
+      - uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: matcha-state-${{ github.run_id }}
+          restore-keys: matcha-state-
+
+      - run: python matcha_stock_bot.py
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+
+      # 把這次的狀態存起來，給下一次比對
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: state.json
+          key: matcha-state-${{ github.run_id }}
