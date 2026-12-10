@@ -22,7 +22,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: matcha_stock_bot.py
+          cache-dependency-path: matcha_stock_check.py
 
       - run: pip install requests beautifulsoup4
 
@@ -33,7 +33,7 @@ jobs:
           key: matcha-state-${{ github.run_id }}
           restore-keys: matcha-state-
 
-      - run: python matcha_stock_bot.py
+      - run: python matcha_stock_check.py
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
