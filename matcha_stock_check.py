@@ -31,8 +31,8 @@ PRODUCTS = {
 # 只有「有貨」時才推播？False = 每天都推一份完整報告（含價格）
 ONLY_NOTIFY_WHEN_IN_STOCK = False
 
-TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "9135750681:AAF-fQ-R-q2nPflXmmYEmN2y5NIRowevcy4")
-TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "6179450014")
+TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
+TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
 
 HEADERS = {
     "User-Agent": (
