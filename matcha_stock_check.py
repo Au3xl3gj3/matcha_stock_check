@@ -18,8 +18,13 @@ import re
 import sys
 import time
 
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 import requests
 from bs4 import BeautifulSoup
+
+TW = ZoneInfo("Asia/Taipei")  # GitHub 主機是 UTC，時間一律換成台灣時間
 
 # ===== 1. 要追蹤的商品（名稱只是顯示用，可自訂） =====
 PRODUCTS = {
@@ -28,8 +33,19 @@ PRODUCTS = {
     # "又玄 Yugen":  "https://www.marukyu-koyamaen.co.jp/english/shop/products/yyyyyyy",
 }
 
-# 只有「有貨」時才推播？False = 每天都推一份完整報告（含價格）
-ONLY_NOTIFY_WHEN_IN_STOCK = False
+# 推播規則：
+#   - 任何品項「缺貨 → 有貨」：立刻推播 🔔
+#   - 任何品項「有貨 → 缺貨」：NOTIFY_SOLD_OUT=True 時推播
+#   - 每天 DAILY_REPORT_HOUR（台灣時間）之後第一次執行：推一份完整報告，確認機器人還活著
+#     （設成 None 就不推每日報告）
+NOTIFY_SOLD_OUT = True
+DAILY_REPORT_HOUR = 9
+
+# True = 每次執行都推一份完整報告（每 10 分鐘一則）；False = 只在狀態改變時推
+ALWAYS_NOTIFY = True
+
+# 上次的庫存狀態存在這個檔案（GitHub Actions 會用 cache 保存它）
+STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
@@ -132,7 +148,9 @@ def check_product(url: str) -> list[tuple[str, bool, str]]:
 # ---------- Telegram ----------
 def send_telegram(text: str) -> None:
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
-        print("[warn] 未設定 TG_BOT_TOKEN / TG_CHAT_ID，只印出訊息。")
+        print("[warn] 未設定 TG_BOT_TOKEN / TG_CHAT_ID，沒有推播，只印出訊息。")
+        print(f"       目前讀到 TG_BOT_TOKEN={'有' if TG_BOT_TOKEN else '空的'}，"
+              f"TG_CHAT_ID={'有' if TG_CHAT_ID else '空的'}")
         return
     r = requests.post(
         f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
@@ -144,12 +162,16 @@ def send_telegram(text: str) -> None:
         },
         timeout=30,
     )
-    r.raise_for_status()
+    if not r.ok:
+        # 把 Telegram 回傳的錯誤原因印出來，例如 chat not found / Unauthorized
+        print(f"[error] Telegram 推播失敗 HTTP {r.status_code}: {r.text}")
+        r.raise_for_status()
+    print("[ok] 已推送到 Telegram")
 
 
-def build_report(all_results: dict) -> tuple[str, bool]:
+def build_report(all_results: dict, title: str = "🍵 <b>丸久小山園 抹茶庫存</b>") -> tuple[str, bool]:
     """all_results: {名稱: (url, [(規格, 有貨, 價格)] 或 Exception)}"""
-    lines = ["🍵 <b>丸久小山園 抹茶庫存</b>", time.strftime("%Y-%m-%d %H:%M"), ""]
+    lines = [title, datetime.now(TW).strftime("%Y-%m-%d %H:%M"), ""]
     any_in_stock = False
     for name, (url, results) in all_results.items():
         if isinstance(results, Exception):
@@ -173,14 +195,63 @@ def main() -> int:
             all_results[name] = (url, e)
         time.sleep(2)  # 對官網客氣一點
 
-    text, any_in_stock = build_report(all_results)
+    text, _ = build_report(all_results)
     print(re.sub(r"<[^>]+>", "", text))
 
-    if ONLY_NOTIFY_WHEN_IN_STOCK and not any_in_stock:
-        print("全部缺貨，不推播。")
-        return 0
-    send_telegram(text)
+    # ---- 和上次狀態比對 ----
+    state = load_state()
+    prev = state.get("stock", {})
+    now_stock, restocked, sold_out = {}, [], []
+    for name, (url, results) in all_results.items():
+        if isinstance(results, Exception):
+            # 檢查失敗就沿用上次狀態，避免網站暫時掛掉時誤報
+            now_stock.update({k: v for k, v in prev.items() if k.startswith(name + "|")})
+            continue
+        for label, in_stock, price in results:
+            key = f"{name}|{label}"
+            now_stock[key] = in_stock
+            disp = name if label == "default" else f"{name} {label}"
+            line = f'<a href="{url}">{disp}</a>' + (f"　{price}" if price else "")
+            if key in prev and prev[key] != in_stock:
+                (restocked if in_stock else sold_out).append(line)
+
+    msgs = []
+    if restocked:
+        msgs.append("🔔 <b>補貨了！</b>\n" + "\n".join("✅ " + l for l in restocked))
+    if sold_out and NOTIFY_SOLD_OUT:
+        msgs.append("😢 <b>又賣完了</b>\n" + "\n".join("❌ " + l for l in sold_out))
+
+    now = datetime.now(TW)
+    today = now.strftime("%Y-%m-%d")
+    first_run = not prev
+    daily_due = (DAILY_REPORT_HOUR is not None and now.hour >= DAILY_REPORT_HOUR
+                 and state.get("last_daily") != today)
+    if ALWAYS_NOTIFY or first_run or daily_due:
+        msgs.append(text)
+        if daily_due:
+            state["last_daily"] = today
+
+    for m in msgs:
+        send_telegram(m)
+    if not msgs:
+        print("狀態沒變，不推播。")
+
+    state["stock"] = now_stock
+    save_state(state)
     return 0
+
+
+def load_state() -> dict:
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state: dict) -> None:
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
 
 
 # ---------- 除錯 / 自我測試 ----------
